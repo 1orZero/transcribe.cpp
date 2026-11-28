@@ -2040,10 +2040,9 @@ transcribe_status rescore_vocabulary(const HostDecoderWeights &    w,
                 std::vector<float> scratch_x;
                 next_state.reset(n_layers, H);
                 for (size_t k = 0; k < needed.size(); ++k) {
-                    const auto cp    = std::upper_bound(capture.checkpoints.begin(), capture.checkpoints.end(),
-                                                        needed[k],
-                                                        [](int t, const PredictorCheckpoint & c) { return t < c.token; }) -
-                                   1;
+                    const auto cp = std::upper_bound(capture.checkpoints.begin(), capture.checkpoints.end(), needed[k],
+                                                     [](int t, const PredictorCheckpoint & c) { return t < c.token; }) -
+                                    1;
                     LstmState  state = cp->state;
                     int        last  = cp->last_token;
                     for (int i = cp->token; i < needed[k]; ++i) {
@@ -2067,7 +2066,7 @@ transcribe_status rescore_vocabulary(const HostDecoderWeights &    w,
                 // neighbouring tokens' frames. When the next token falls inside the
                 // tail, both paths must end by emitting it there; otherwise by a
                 // blank at the window's last frame.
-                int64_t s = std::max<int64_t>(first.step_at_emit - k_vocab_window_lead, 0);
+                int64_t          s     = std::max<int64_t>(first.step_at_emit - k_vocab_window_lead, 0);
                 if (c.first > 0) {
                     s = std::max<int64_t>(s, tokens[static_cast<size_t>(c.first - 1)].step_at_emit);
                 }
@@ -2092,8 +2091,8 @@ transcribe_status rescore_vocabulary(const HostDecoderWeights &    w,
                 }
                 ggml_backend_tensor_set(
                     joint.enc_in,
-                    enc_proj + static_cast<size_t>(s - enc_proj_first_frame) * static_cast<size_t>(w.joint.joint_h),
-                    0, static_cast<size_t>(W) * static_cast<size_t>(w.joint.joint_h) * sizeof(float));
+                    enc_proj + static_cast<size_t>(s - enc_proj_first_frame) * static_cast<size_t>(w.joint.joint_h), 0,
+                    static_cast<size_t>(W) * static_cast<size_t>(w.joint.joint_h) * sizeof(float));
 
                 const auto snap_at = std::lower_bound(needed.begin(), needed.end(), c.first);
                 if (snap_at == needed.end() || *snap_at != c.first) {
@@ -2108,7 +2107,8 @@ transcribe_status rescore_vocabulary(const HostDecoderWeights &    w,
                 double       heard_lp = 0.0;
                 double       term_lp  = 0.0;
                 const auto & term     = bias.terms[static_cast<size_t>(c.term)];
-                const double boost    = static_cast<double>(bias.boost) * static_cast<double>(term.ids.size());
+                const double boost =
+                    vocabulary_term_bonus(static_cast<double>(bias.boost), static_cast<int>(term.ids.size()));
                 if (!scorer.score(snapshots[snap], heard, next_id, k_neg_inf, heard_lp) ||
                     !scorer.score(snapshots[snap], term.ids, next_id, heard_lp - boost, term_lp)) {
                     return TRANSCRIBE_ERR_BACKEND;
@@ -2162,7 +2162,6 @@ transcribe_status rescore_vocabulary(const HostDecoderWeights &    w,
             (t_replayed - t_start) / 1000.0);
     return TRANSCRIBE_OK;
 }
-
 
 // ---------------------------------------------------------------------------
 // RNN-T greedy decode with vocabulary-tree branching
@@ -2231,9 +2230,9 @@ bool build_batch_pred_graph(BatchPredGraph &      g,
             ggml_add(g.ctx, ggml_add(g.ctx, ggml_mul_mat(g.ctx, lh.g_Wx, in), ggml_mul_mat(g.ctx, lh.g_Wh, g.ph[l])),
                      lh.g_b);  // [4H, N]
         auto part = [&](int k) {
-            return ggml_cont(g.ctx, ggml_view_2d(g.ctx, gates, H, N, gates->nb[1],
-                                                 static_cast<size_t>(k) * static_cast<size_t>(H) *
-                                                     ggml_element_size(gates)));
+            return ggml_cont(g.ctx,
+                             ggml_view_2d(g.ctx, gates, H, N, gates->nb[1],
+                                          static_cast<size_t>(k) * static_cast<size_t>(H) * ggml_element_size(gates)));
         };
         ggml_tensor * i_ = ggml_sigmoid(g.ctx, part(0));
         ggml_tensor * f_ = ggml_sigmoid(g.ctx, part(1));
@@ -2334,14 +2333,14 @@ struct BeamNode {
 };
 
 struct BeamHyp {
-    double     score = 0.0;  // log P(tokens, alignment so far)
-    uint64_t   key        = 0;  // hash of the token sequence
-    int        tail       = -1;
-    int        len        = 0;
-    int        last_token = -1;
-    LstmState  prev;   // the predictor before consuming last_token
-    LstmState  state;  // and after; state.h.back() is the decoder output
-    std::shared_ptr<const std::vector<float>> proj;  // pred_w @ state.h.back() + pred_b
+    double                                    score      = 0.0;  // log P(tokens, alignment so far)
+    uint64_t                                  key        = 0;    // hash of the token sequence
+    int                                       tail       = -1;
+    int                                       len        = 0;
+    int                                       last_token = -1;
+    LstmState                                 prev;   // the predictor before consuming last_token
+    LstmState                                 state;  // and after; state.h.back() is the decoder output
+    std::shared_ptr<const std::vector<float>> proj;   // pred_w @ state.h.back() + pred_b
 };
 
 // A predictor step's result, kept by token-sequence key: in a long pause the
@@ -2364,53 +2363,53 @@ uint64_t extend_key(uint64_t key, int token) {
 namespace {
 
 struct TreeShadow {
-    double   raw_score             = 0.0;
-    double   vit_score             = 0.0;
-    uint64_t key                   = 0;
-    int      tail                  = -1;
-    int      len                   = 0;
-    int      last_token            = -1;
-    int      origin_len            = 0;
-    int      origin_frame          = 0;
-    int      node                  = 0;
-    int      depth                 = 0;
-    int      wait_left             = 0;
-    int      completed_term        = -1;
-    int      completed_pieces      = 0;
-    int      completed_frame       = 0;
-    int      post_tokens           = 0;
-    int      post_words            = 0;
-    int      first_post_word_frame = -1;
-    bool     post_apostrophe       = false;
+    double                                    raw_score             = 0.0;
+    double                                    vit_score             = 0.0;
+    uint64_t                                  key                   = 0;
+    int                                       tail                  = -1;
+    int                                       len                   = 0;
+    int                                       last_token            = -1;
+    int                                       origin_len            = 0;
+    int                                       origin_frame          = 0;
+    int                                       node                  = 0;
+    int                                       depth                 = 0;
+    int                                       wait_left             = 0;
+    int                                       completed_term        = -1;
+    int                                       completed_pieces      = 0;
+    int                                       completed_frame       = 0;
+    int                                       post_tokens           = 0;
+    int                                       post_words            = 0;
+    int                                       first_post_word_frame = -1;
+    bool                                      post_apostrophe       = false;
     LstmState                                 prev;
     LstmState                                 state;
     std::shared_ptr<const std::vector<float>> proj;
 };
 
 struct TreeExpansion {
-    int    parent                = -1;
-    int    token                 = 0;
-    double raw_score             = 0.0;
-    double vit_score             = 0.0;
-    int    origin_len            = 0;
-    int    origin_frame          = 0;
-    int    node                  = 0;
-    int    depth                 = 0;
-    int    completed_term        = -1;
-    int    completed_pieces      = 0;
-    int    completed_frame       = 0;
-    int    post_tokens           = 0;
-    int    post_words            = 0;
-    int    first_post_word_frame = -1;
-    bool   post_apostrophe       = false;
-    uint64_t         g_key        = 0;
-    int              g_tail       = -1;
-    int              g_len        = 0;
-    int              g_last_token = -1;
-    LstmState        g_prev;
-    LstmState        g_state;
-    float            tok_p        = 0.0f;
-    int              target_step  = 1;
+    int       parent                = -1;
+    int       token                 = 0;
+    double    raw_score             = 0.0;
+    double    vit_score             = 0.0;
+    int       origin_len            = 0;
+    int       origin_frame          = 0;
+    int       node                  = 0;
+    int       depth                 = 0;
+    int       completed_term        = -1;
+    int       completed_pieces      = 0;
+    int       completed_frame       = 0;
+    int       post_tokens           = 0;
+    int       post_words            = 0;
+    int       first_post_word_frame = -1;
+    bool      post_apostrophe       = false;
+    uint64_t  g_key                 = 0;
+    int       g_tail                = -1;
+    int       g_len                 = 0;
+    int       g_last_token          = -1;
+    LstmState g_prev;
+    LstmState g_state;
+    float     tok_p       = 0.0f;
+    int       target_step = 1;
 };
 
 void merge_shadow(std::vector<TreeShadow> & set, TreeShadow && h) {
@@ -2465,10 +2464,12 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
     constexpr double       k_prune_slack = 4.5;
     constexpr int          k_max_age     = 28;
     const double           tree_boost    = static_cast<double>(options.boost);
-    const double           skel_boost =
-        options.skeleton_boost > 0.0f ? static_cast<double>(options.skeleton_boost) : tree_boost;
-    const double B_max          = std::max(tree_boost, skel_boost);
-    const double max_tree_bonus = static_cast<double>(tree.nodes[0].max_rem) * B_max;
+    const double skel_boost = options.skeleton_boost > 0.0f ? static_cast<double>(options.skeleton_boost) : tree_boost;
+    const double B_max      = std::max(tree_boost, skel_boost);
+    auto         bonus_n    = [&](int n_pcs) -> double {
+        return vocabulary_term_bonus(B_max, n_pcs);
+    };
+    const double max_tree_bonus = bonus_n(tree.nodes[0].max_rem);
 
     int apostrophe_id = -1;
     for (int id = 0; id < tok.n_tokens(); ++id) {
@@ -2586,10 +2587,10 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
 
     auto max_bonus_of = [&](const TreeShadow & s) -> double {
         if (s.completed_term >= 0) {
-            return static_cast<double>(s.completed_pieces) * B_max;
+            return bonus_n(s.completed_pieces);
         }
         if (s.node > 0) {
-            return static_cast<double>(s.depth + tree.nodes[static_cast<size_t>(s.node)].max_rem) * B_max;
+            return bonus_n(s.depth + tree.nodes[static_cast<size_t>(s.node)].max_rem);
         }
         return max_tree_bonus;
     };
@@ -2623,10 +2624,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
     int g_last_emit_frame       = -10;
     int g_last_word_start_frame = -10;
 
-    auto materialize_expansions = [&](std::vector<TreeExpansion> &          exps,
-                                      const std::vector<TreeShadow> *       parents,
-                                      std::vector<std::vector<TreeShadow>> & dst_steps,
-                                      int                                   fixed_step) -> bool {
+    auto materialize_expansions = [&](std::vector<TreeExpansion> & exps, const std::vector<TreeShadow> * parents,
+                                      std::vector<std::vector<TreeShadow>> & dst_steps, int fixed_step) -> bool {
         if (exps.empty()) {
             return true;
         }
@@ -2659,13 +2658,14 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             }
         }
         for (size_t k = 0; k < exps.size(); ++k) {
-            const TreeExpansion & e          = exps[k];
-            const int             p_tail     = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].tail : e.g_tail;
-            const int             p_len      = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].len : e.g_len;
-            const int             p_last_tok = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].last_token : e.g_last_token;
-            const LstmState &     p_prev     = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].prev : e.g_prev;
-            const LstmState &     p_state    = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].state : e.g_state;
-            BeamNode              node;
+            const TreeExpansion & e      = exps[k];
+            const int             p_tail = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].tail : e.g_tail;
+            const int             p_len  = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].len : e.g_len;
+            const int             p_last_tok =
+                e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].last_token : e.g_last_token;
+            const LstmState & p_prev  = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].prev : e.g_prev;
+            const LstmState & p_state = e.parent >= 0 ? (*parents)[static_cast<size_t>(e.parent)].state : e.g_state;
+            BeamNode          node;
             node.parent = p_tail;
             node.id     = e.token;
             node.p      = e.tok_p;
@@ -2676,9 +2676,9 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             }
             nodes.push_back(std::move(node));
 
-            const PredResult & r = pred_cache.count(keys[k]) != 0 ? pred_cache.at(keys[k]) :
-                                                                    new_states[static_cast<size_t>(batch_of[k])];
-            TreeShadow         h;
+            const PredResult & r =
+                pred_cache.count(keys[k]) != 0 ? pred_cache.at(keys[k]) : new_states[static_cast<size_t>(batch_of[k])];
+            TreeShadow h;
             h.raw_score             = e.raw_score;
             h.vit_score             = e.vit_score;
             h.key                   = keys[k];
@@ -2743,7 +2743,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                         continue;
                     }
                     const int    rem       = tree.nodes[static_cast<size_t>(rnode)].max_rem;
-                    const double max_bonus = static_cast<double>(1 + rem) * B_max;
+                    const double max_bonus = bonus_n(1 + rem);
                     if (lp + max_bonus < -k_prune_slack) {
                         continue;
                     }
@@ -2833,12 +2833,12 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             const PredResult & r = pred_cache.at(new_key);
             G.key                = new_key;
             G.tail               = static_cast<int>(nodes.size()) - 1;
-            G.len               += 1;
-            G.last_token         = pred_token;
-            G.prev               = std::move(G.state);
-            G.state              = r.state;
-            G.proj               = r.proj;
-            g_last_emit_frame    = t;
+            G.len += 1;
+            G.last_token      = pred_token;
+            G.prev            = std::move(G.state);
+            G.state           = r.state;
+            G.proj            = r.proj;
+            g_last_emit_frame = t;
             if (pred_token >= 0 && pred_token < static_cast<int>(tree.piece_kind.size()) &&
                 tree.piece_kind[static_cast<size_t>(pred_token)] == VocabularyTree::k_word_start) {
                 g_last_word_start_frame = t;
@@ -2847,22 +2847,20 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
 
         // Materialize root spawns from G into step_shadows[gs + 1].
         if (!root_reqs.empty()) {
-            root_reqs.erase(std::remove_if(root_reqs.begin(), root_reqs.end(),
-                                           [&](const TreeExpansion & e) {
-                                               const double mb =
-                                                   e.completed_term >= 0 ?
-                                                       static_cast<double>(e.completed_pieces) * B_max :
-                                                       static_cast<double>(
-                                                           e.depth +
-                                                           tree.nodes[static_cast<size_t>(e.node)].max_rem) *
-                                                           B_max;
-                                               return e.raw_score + mb < G.score - k_prune_slack;
-                                           }),
-                            root_reqs.end());
-            if (static_cast<int>(root_reqs.size()) > 4) {
+            root_reqs.erase(
+                std::remove_if(root_reqs.begin(), root_reqs.end(),
+                               [&](const TreeExpansion & e) {
+                                   const double mb =
+                                       e.completed_term >= 0 ?
+                                           bonus_n(e.completed_pieces) :
+                                           bonus_n(e.depth + tree.nodes[static_cast<size_t>(e.node)].max_rem);
+                                   return e.raw_score + mb < G.score - k_prune_slack;
+                               }),
+                root_reqs.end());
+            if (static_cast<int>(root_reqs.size()) > 12) {
                 std::sort(root_reqs.begin(), root_reqs.end(),
                           [](const TreeExpansion & a, const TreeExpansion & b) { return a.raw_score > b.raw_score; });
-                root_reqs.resize(4);
+                root_reqs.resize(12);
             }
             const size_t n_before = nodes.size();
             if (!materialize_expansions(root_reqs, nullptr, step_shadows, -1)) {
@@ -2950,7 +2948,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                             continue;
                         }
                         const int    rem = tree.nodes[static_cast<size_t>(rnode)].max_rem;
-                        const double mb  = static_cast<double>(1 + rem) * B_max;
+                        const double mb  = bonus_n(1 + rem);
                         if (a.raw_score + lp + mb < G.score - k_prune_slack) {
                             continue;
                         }
@@ -2986,7 +2984,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                         const int    next_depth = a.depth + 1;
                         const auto & nn         = tree.nodes[static_cast<size_t>(next_node)];
                         if (nn.end) {
-                            const double mb = static_cast<double>(next_depth) * B_max;
+                            const double mb = bonus_n(next_depth);
                             if (a.raw_score + lp + mb >= G.score - k_prune_slack) {
                                 TreeExpansion e;
                                 e.parent           = static_cast<int>(i);
@@ -3005,7 +3003,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                             }
                         }
                         if (!nn.children.empty()) {
-                            const double mb = static_cast<double>(next_depth + nn.max_rem) * B_max;
+                            const double mb = bonus_n(next_depth + nn.max_rem);
                             if (a.raw_score + lp + mb >= G.score - k_prune_slack) {
                                 TreeExpansion e;
                                 e.parent       = static_cast<int>(i);
@@ -3029,7 +3027,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                               VocabularyTree::k_other;
                         if (!(a.post_tokens == 0 && kind == VocabularyTree::k_word_continue)) {
                             const double lp = static_cast<double>(col[gtok]) - lse;
-                            const double mb = static_cast<double>(a.completed_pieces) * B_max;
+                            const double mb = bonus_n(a.completed_pieces);
                             if (a.raw_score + lp + mb >= G.score - k_prune_slack) {
                                 TreeExpansion e;
                                 e.parent                = static_cast<int>(i);
@@ -3046,8 +3044,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                 e.first_post_word_frame = (a.post_words == 0 && kind == VocabularyTree::k_word_start) ?
                                                               t :
                                                               a.first_post_word_frame;
-                                e.post_apostrophe       = a.post_apostrophe || (a.post_tokens == 0 && gtok == apostrophe_id);
-                                e.tok_p                 = conf();
+                                e.post_apostrophe = a.post_apostrophe || (a.post_tokens == 0 && gtok == apostrophe_id);
+                                e.tok_p           = conf();
                                 expansions.push_back(std::move(e));
                             }
                         }
@@ -3061,13 +3059,11 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             if (static_cast<int>(expansions.size()) > k_max_shadows) {
                 std::sort(expansions.begin(), expansions.end(), [&](const TreeExpansion & a, const TreeExpansion & b) {
                     const double ma = a.completed_term >= 0 ?
-                                          static_cast<double>(a.completed_pieces) * B_max :
-                                          static_cast<double>(a.depth + tree.nodes[static_cast<size_t>(a.node)].max_rem) *
-                                              B_max;
+                                          bonus_n(a.completed_pieces) :
+                                          bonus_n(a.depth + tree.nodes[static_cast<size_t>(a.node)].max_rem);
                     const double mb = b.completed_term >= 0 ?
-                                          static_cast<double>(b.completed_pieces) * B_max :
-                                          static_cast<double>(b.depth + tree.nodes[static_cast<size_t>(b.node)].max_rem) *
-                                              B_max;
+                                          bonus_n(b.completed_pieces) :
+                                          bonus_n(b.depth + tree.nodes[static_cast<size_t>(b.node)].max_rem);
                     return a.raw_score + ma > b.raw_score + mb;
                 });
                 expansions.resize(k_max_shadows);
@@ -3158,7 +3154,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
             }
             const double per_pc = (cls > 0) ? skel_boost : tree_boost;
             const double base   = cls == 0 ? s.vit_score : s.raw_score;
-            const double eff    = base + static_cast<double>(s.completed_pieces) * per_pc;
+            const double eff    = base + vocabulary_term_bonus(per_pc, s.completed_pieces);
             if (eff > best_eff) {
                 best_eff = eff;
                 best_idx = static_cast<int>(i);
@@ -3167,8 +3163,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
 
         if (best_idx >= 0) {
             TreeShadow & win = shadows[static_cast<size_t>(best_idx)];
-            log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG,
-                    "parakeet tree: \"%s\" beat greedy at frame %d (score %.2f > %.2f)",
+            log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG, "parakeet tree: \"%s\" beat greedy at frame %d (score %.2f > %.2f)",
                     bias.terms[static_cast<size_t>(win.completed_term)].text.c_str(), t, best_eff, G.score);
             if (win.tail >= 0) {
                 g_last_emit_frame = std::max(g_last_emit_frame, nodes[static_cast<size_t>(win.tail)].step);
@@ -3195,13 +3190,12 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                                  return t - s.origin_frame > k_max_age ||
                                                         s.raw_score + max_bonus_of(s) < G.score - k_prune_slack;
                                              }
-                                             const bool synced =
-                                                 (t == T_enc - 1) ||
-                                                 (s.post_words >= 1 && s.last_token == G.last_token &&
-                                                  g_last_word_start_frame > s.origin_frame) ||
-                                                 (s.post_words == 0 && t - s.completed_frame >= 3 &&
-                                                  t - g_last_emit_frame >= 2) ||
-                                                 (t - s.completed_frame >= 6);
+                                             const bool synced = (t == T_enc - 1) ||
+                                                                 (s.post_words >= 1 && s.last_token == G.last_token &&
+                                                                  g_last_word_start_frame > s.origin_frame) ||
+                                                                 (s.post_words == 0 && t - s.completed_frame >= 3 &&
+                                                                  t - g_last_emit_frame >= 2) ||
+                                                                 (t - s.completed_frame >= 6);
                                              return synced || s.raw_score + max_bonus_of(s) < G.score - k_prune_slack;
                                          }),
                           shadows.end());
@@ -3215,7 +3209,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
 
         if (capture != nullptr && (t % 64 == 63)) {
             reached.assign(nodes.size(), 0);
-            for (int i = G.tail; i >= 0 && reached[static_cast<size_t>(i)] == 0; i = nodes[static_cast<size_t>(i)].parent) {
+            for (int i = G.tail; i >= 0 && reached[static_cast<size_t>(i)] == 0;
+                 i     = nodes[static_cast<size_t>(i)].parent) {
                 reached[static_cast<size_t>(i)] = 1;
             }
             for (const TreeShadow & h : shadows) {

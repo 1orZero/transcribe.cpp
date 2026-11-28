@@ -49,6 +49,10 @@ void print_usage(const char * argv0) {
                  "  --vocabulary TERMS    comma-separated custom terms, priority order;\n"
                  "                        repeatable (models with the vocabulary feature)\n"
                  "  --vocabulary-file P   custom terms, one per line\n"
+                 "  --contextual-vocabulary TERMS\n"
+                 "  --contextual-vocabulary-file P\n"
+                 "                        contextual (e.g. on-screen) terms; added to vocabulary\n"
+                 "                        and corroborated for short-term Parakeet biasing\n"
                  "  --prompt TEXT         context text, or the instruction for --task instruct\n"
                  "  --prefix TEXT         transcript text the model continues from\n"
                  "  --target-language ISO target language for translation (e.g. de, es, fr)\n"
@@ -209,14 +213,16 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
                 std::fprintf(stderr, "error: --task must be transcribe, translate or instruct\n");
                 return false;
             }
-        } else if (a == "--vocabulary" || a == "--vocabulary-file") {
+        } else if (a == "--vocabulary" || a == "--vocabulary-file" || a == "--contextual-vocabulary" ||
+                   a == "--contextual-vocabulary-file") {
             const char * v = take_value(a.c_str());
             if (!v) {
                 return false;
             }
-            std::string text = v;
-            char        sep  = ',';
-            if (a == "--vocabulary-file") {
+            std::string text          = v;
+            char        sep           = ',';
+            const bool  is_contextual = (a == "--contextual-vocabulary" || a == "--contextual-vocabulary-file");
+            if (a == "--vocabulary-file" || a == "--contextual-vocabulary-file") {
                 std::ifstream f(v);
                 if (!f) {
                     std::fprintf(stderr, "error: cannot read %s\n", v);
@@ -242,7 +248,23 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
                     --b0;
                 }
                 if (b0 > a0) {
-                    out.vocabulary.emplace_back(text.substr(a0, b0 - a0));
+                    std::string term = text.substr(a0, b0 - a0);
+                    if (is_contextual) {
+                        auto    it  = std::find(out.vocabulary.begin(), out.vocabulary.end(), term);
+                        int32_t idx = 0;
+                        if (it == out.vocabulary.end()) {
+                            idx = static_cast<int32_t>(out.vocabulary.size());
+                            out.vocabulary.push_back(std::move(term));
+                        } else {
+                            idx = static_cast<int32_t>(it - out.vocabulary.begin());
+                        }
+                        if (std::find(out.contextual_vocabulary.begin(), out.contextual_vocabulary.end(), idx) ==
+                            out.contextual_vocabulary.end()) {
+                            out.contextual_vocabulary.push_back(idx);
+                        }
+                    } else {
+                        out.vocabulary.push_back(std::move(term));
+                    }
                 }
                 start = end + 1;
             }

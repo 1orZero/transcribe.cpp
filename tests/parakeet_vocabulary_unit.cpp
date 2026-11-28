@@ -342,6 +342,37 @@ int main() {
     }
 
     check(pv::k_vocab_default_boost == 1.5f, "default vocabulary boost is 1.5");
+    check(pv::k_vocab_max_terms == 128, "vocabulary bias cap is 128 terms");
+    check(pv::vocabulary_term_bonus(0.0, 3) == 0.0, "off boost gives zero bonus");
+    check(pv::vocabulary_term_bonus(1.5, 1) > 2.79 && pv::vocabulary_term_bonus(1.5, 1) < 2.81,
+          "1-piece sublinear bonus at 1.5");
+    check(pv::vocabulary_term_bonus(1.5, 3) > 4.79 && pv::vocabulary_term_bonus(1.5, 3) < 4.81,
+          "3-piece sublinear bonus at 1.5");
+    check(pv::vocabulary_term_bonus(1.0, 2) < pv::vocabulary_term_bonus(1.5, 2) &&
+              pv::vocabulary_term_bonus(1.5, 2) < pv::vocabulary_term_bonus(4.0, 2),
+          "sublinear bonus scales monotonically across boost levels");
+
+    {
+        // 3-4 letter terms never fuzzy-match globally, and do fuzzy-match on
+        // exact skeleton or trailing-stop acronym only when corroborated by
+        // active context or sounds_like.
+        auto uncorroborated = bias({ "git", "Jest", "NaN", "Code" });
+        check(pv::find_vocabulary_candidates(words({ "get", "just", "NAND", "coded" }), uncorroborated).empty(),
+              "uncorroborated 3-4 letter terms never fuzzy-match");
+
+        auto corroborated = uncorroborated;
+        for (auto & t : corroborated.terms) {
+            t.allow_short_fuzzy = true;
+        }
+        const auto cs = pv::find_vocabulary_candidates(words({ "get", "just", "NAND", "coded", "good" }), corroborated);
+        check(has(cs, 0, 1, 0), "corroborated 3-letter term matches 1-edit exact skeleton");
+        check(has(cs, 1, 2, 1), "corroborated 4-letter term matches 1-edit exact skeleton");
+        check(has(cs, 2, 3, 2), "corroborated 3-letter acronym matches trailing consonant");
+        check(!has(cs, 3, 4, 3), "-d past tense on -e stem stays protected as an inflection");
+        check(!has(cs, 4, 5, 0), "corroborated 3-letter term still rejects 2-edit words");
+        check(pv::classify_vocabulary_span(words({ "get" }), corroborated, 0) == 1,
+              "corroborated short skeleton match gets full boost in tree decode");
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

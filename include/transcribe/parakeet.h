@@ -146,12 +146,23 @@ TRANSCRIBE_API void transcribe_parakeet_buffered_stream_ext_init(struct transcri
  *                little to tell a declared mishearing from an ordinary
  *                word.
  */
+/*
+ *   contextual_terms
+ *                Optional indices into vocabulary for terms corroborated
+ *                by active foreground context (such as words visible on
+ *                screen). Terms of 3-4 letters are fuzzy-matched by sound
+ *                only when listed in contextual_terms or accompanied by a
+ *                usable sounds_like spelling; uncorroborated short terms
+ *                match only exact sounds_like spellings.
+ */
 struct transcribe_parakeet_vocabulary_ext {
     struct transcribe_ext ext;
     float                 boost;
     const char * const *  sounds_like;
     const int32_t *       sounds_like_term;
     int32_t               n_sounds_like;
+    const int32_t *       contextual_terms;
+    int32_t               n_contextual_terms;
 };
 
 /* Fills ext.size/kind, boost = -1 (family default), and no spellings. */

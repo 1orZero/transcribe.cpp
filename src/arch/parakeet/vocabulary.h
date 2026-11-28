@@ -53,7 +53,7 @@ class Tokenizer;
 
 namespace transcribe::parakeet {
 
-constexpr int   k_vocab_max_terms         = 64;
+constexpr int   k_vocab_max_terms         = 128;
 constexpr int   k_vocab_max_spellings     = 256;
 constexpr int   k_vocab_max_term_bytes    = 128;
 constexpr int   k_vocab_max_term_tokens   = 12;
@@ -62,16 +62,32 @@ constexpr int   k_vocab_max_candidates    = 16;
 constexpr int   k_vocab_max_window_frames = 96;
 constexpr int   k_vocab_window_lead       = 4;  // frames before the span's first token
 constexpr int   k_vocab_window_tail       = 6;  // frames after its last
-// Shortest term (in letters) matched by sound alone; shorter terms are
-// matched only through their sounds-like spellings.
+// Shortest term (in letters) matched by sound without contextual or
+// sounds-like corroboration; 3-4 letter terms fuzzy-match only when
+// corroborated, and 1-2 letter terms match only exact sounds-like spellings.
 constexpr int   k_vocab_min_fuzzy_letters = 5;
-constexpr float k_vocab_default_boost = 1.5f;  // nats per term piece
+constexpr float k_vocab_default_boost     = 1.5f;
+constexpr float k_vocab_sublinear_b0      = 2.8f;
+constexpr float k_vocab_sublinear_b1      = 1.0f;
+
+// Sublinear term bonus (b0 + b1 * (n_pieces - 1)), scaled proportionally to
+// boost / k_vocab_default_boost so single-piece technical words get enough
+// prior correction without over-boosting long multi-piece terms.
+inline double vocabulary_term_bonus(double boost, int n_pieces) {
+    if (n_pieces <= 0 || boost <= 0.0) {
+        return 0.0;
+    }
+    const double scale = boost / static_cast<double>(k_vocab_default_boost);
+    return scale * (static_cast<double>(k_vocab_sublinear_b0) +
+                    static_cast<double>(k_vocab_sublinear_b1) * static_cast<double>(n_pieces - 1));
+}
 
 struct VocabularyTerm {
     std::string          text;
     std::vector<int32_t> ids;       // SentencePiece pieces of " " + text
     std::string          letters;   // vocabulary_letters(text)
     std::string          skeleton;  // vocabulary_skeleton(letters)
+    bool                 allow_short_fuzzy = false;
 };
 
 struct VocabularySpelling {
@@ -97,6 +113,7 @@ struct VocabularyTree {
 
     void add(const std::vector<int32_t> & ids, int term = -1);
     int  child(int node, int32_t token) const;
+
     bool empty() const { return nodes.size() <= 1; }
 };
 

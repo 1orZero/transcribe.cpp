@@ -314,7 +314,7 @@ struct VocabularyTree;
 struct TreeOptions {
     // nats per piece of a vocabulary term on a span greedy decoding spelled
     // some other way
-    float boost = 0.9f;
+    float boost          = 0.9f;
     // nats per piece when the greedy span also matches the term's consonant
     // skeleton or sounds-like rules (0 uses `boost`)
     float skeleton_boost = 0.0f;

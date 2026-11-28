@@ -72,8 +72,8 @@ pub use diarize::{DiarizeInfo, DiarizeOptions, DiarizeSession, DiarizeSessionOpt
 pub use error::{Error, ErrorKind, ErrorReport, Result};
 pub use family::{
     DiarizeExtension, MoonshineStreamingOptions, ParakeetBufferedStreamOptions,
-    ParakeetStreamOptions, ParakeetVocabularyOptions, RunExtension, SortformerDiarizeOptions, SortformerPreset,
-    StreamExtension, VoxtralRealtimeStreamOptions, WhisperRunOptions,
+    ParakeetStreamOptions, ParakeetVocabularyOptions, RunExtension, SortformerDiarizeOptions,
+    SortformerPreset, StreamExtension, VoxtralRealtimeStreamOptions, WhisperRunOptions,
 };
 pub use langid::{
     LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult, LangIdSession, LangIdSessionOptions,
