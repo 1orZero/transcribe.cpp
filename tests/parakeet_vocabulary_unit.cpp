@@ -341,6 +341,8 @@ int main() {
               "a non-spelling outer span stays rejected");
     }
 
+    check(pv::k_vocab_default_boost == 1.5f, "default vocabulary boost is 1.5");
+
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

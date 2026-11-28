@@ -314,13 +314,13 @@ struct VocabularyTree;
 struct TreeOptions {
     // nats per piece of a vocabulary term on a span greedy decoding spelled
     // some other way
-    float boost = 1.5f;
+    float boost = 0.9f;
     // nats per piece when the greedy span also matches the term's consonant
     // skeleton or sounds-like rules (0 uses `boost`)
     float skeleton_boost = 0.0f;
 };
 
-// TreeOptions::boost as a share of the vocabulary boost (measured at 2.5).
+// TreeOptions::boost as a share of the vocabulary boost (default 1.5 -> 0.9).
 constexpr float k_tree_boost_ratio = 0.6f;
 
 // RNN-T greedy backbone with local vocabulary-tree branching: ordinary speech
