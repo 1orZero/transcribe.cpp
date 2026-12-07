@@ -80,7 +80,7 @@ pub use transcribe_cpp_types::{
     DiarizeInfo, DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, ErrorKind, ErrorReport,
     ExtSlot, Feature, Itn, KvType, LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult,
     LangIdSessionOptions, MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions,
-    Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetStreamOptions, Pnc, Role, Roles,
+    Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetStreamOptions, ParakeetVocabularyOptions, Pnc, Role, Roles,
     RunExtension, RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions,
     SortformerPreset, SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText,
     StreamUpdate, Task, TimestampKind, Timings, Token, Transcript, TranscriptStyle, TurnInfo,

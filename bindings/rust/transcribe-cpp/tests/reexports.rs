@@ -46,6 +46,7 @@ reexported!(
     MoonshineStreamingOptions,
     ParakeetBufferedStreamOptions,
     ParakeetStreamOptions,
+    ParakeetVocabularyOptions,
     Pnc,
     Role,
     Roles,

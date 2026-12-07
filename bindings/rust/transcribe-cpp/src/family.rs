@@ -119,6 +119,13 @@ pub(crate) enum RunExtRaw {
         ext: Box<sys::transcribe_whisper_run_ext>,
         _prompt: Option<CString>,
     },
+    ParakeetVocabulary {
+        ext: Box<sys::transcribe_parakeet_vocabulary_ext>,
+        _spellings: Vec<CString>,
+        _pointers: Vec<*const std::os::raw::c_char>,
+        _terms: Vec<i32>,
+        _contextual: Vec<i32>,
+    },
 }
 
 impl RunExtRaw {
@@ -127,6 +134,10 @@ impl RunExtRaw {
             // `ext` is field 0, so &ext == &the family struct.
             RunExtRaw::Whisper { ext, .. } => {
                 (&**ext) as *const sys::transcribe_whisper_run_ext as *const sys::transcribe_ext
+            }
+            RunExtRaw::ParakeetVocabulary { ext, .. } => {
+                (&**ext) as *const sys::transcribe_parakeet_vocabulary_ext
+                    as *const sys::transcribe_ext
             }
         }
     }
@@ -160,6 +171,45 @@ impl Materialize for RunExtension {
                 Ok(RunExtRaw::Whisper {
                     ext: Box::new(ext),
                     _prompt: prompt,
+                })
+            }
+            RunExtension::ParakeetVocabulary(o) => {
+                let mut ext: sys::transcribe_parakeet_vocabulary_ext =
+                    unsafe { std::mem::zeroed() };
+                unsafe { sys::transcribe_parakeet_vocabulary_ext_init(&mut ext) };
+                set(&mut ext.boost, o.boost);
+                let spellings = o
+                    .sounds_like
+                    .iter()
+                    .map(|(_, s)| CString::new(s.as_str()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let pointers: Vec<*const std::os::raw::c_char> =
+                    spellings.iter().map(|c| c.as_ptr()).collect();
+                let terms: Vec<i32> = o
+                    .sounds_like
+                    .iter()
+                    .map(|(term, _)| i32::try_from(*term).unwrap_or(i32::MAX))
+                    .collect();
+                let contextual: Vec<i32> = o
+                    .contextual_terms
+                    .iter()
+                    .map(|term| i32::try_from(*term).unwrap_or(i32::MAX))
+                    .collect();
+                if !pointers.is_empty() {
+                    ext.sounds_like = pointers.as_ptr();
+                    ext.sounds_like_term = terms.as_ptr();
+                    ext.n_sounds_like = i32::try_from(pointers.len()).unwrap_or(i32::MAX);
+                }
+                if !contextual.is_empty() {
+                    ext.contextual_terms = contextual.as_ptr();
+                    ext.n_contextual_terms = i32::try_from(contextual.len()).unwrap_or(i32::MAX);
+                }
+                Ok(RunExtRaw::ParakeetVocabulary {
+                    ext: Box::new(ext),
+                    _spellings: spellings,
+                    _pointers: pointers,
+                    _terms: terms,
+                    _contextual: contextual,
                 })
             }
             other => Err(unmapped(other)),

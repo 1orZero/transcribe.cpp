@@ -113,6 +113,67 @@ struct transcribe_parakeet_buffered_stream_ext {
 /* Fills ext.size/kind and left/chunk/right_ms = -1 (model default). */
 TRANSCRIBE_API void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_parakeet_buffered_stream_ext * ext);
 
+/* 'PKVB' little-endian = 0x42564B50 */
+#define TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY 0x42564B50u
+
+/*
+ * Vocabulary biasing knobs (run slot; RNN-T and TDT heads). Applies to
+ * transcribe_run, transcribe_run_batch, and transcribe_stream_begin, which
+ * copies it.
+ *
+ * Parakeet honors transcribe_run_params::vocabulary (TRANSCRIBE_FEATURE_
+ * VOCABULARY). An offline RNN-T run follows its greedy decode and, where
+ * the audio could also spell a term, decodes the term alongside it; the
+ * term replaces the greedy words when it outscores them with `boost` per
+ * piece (0.6 x `boost` when the words do not sound like it). TDT heads and
+ * streams rescore after the greedy decode: a word span that sounds like a
+ * term is rescored against the term over the same encoder frames, and the
+ * term replaces it when its alignment log-probability plus `boost` for
+ * each of its pieces is at least the span's. Without this extension the
+ * family default boost applies.
+ *
+ * An exact sounds_like spelling is a declared mishearing, so it needs no
+ * acoustic comparison. A word span that exactly matches one of a term's
+ * sounds_like spellings is replaced by that term without scoring, after
+ * the RNN-T tree decode and alongside TDT/stream rescoring. This also
+ * applies when the term's own spelling scores too poorly for the acoustic
+ * paths to choose it. A spelling is still a sound match to those paths:
+ * the RNN-T tree gives it the full vocabulary boost rather than the 0.6x
+ * tree ratio, but only the exact replacement is unconditional. The usual
+ * span rules still apply: already-written terms, case-only differences,
+ * inflections, and address/path text are left alone.
+ *
+ *   boost        Nats added to a term's score per SentencePiece piece of
+ *                the term. < 0 selects the family default; 0 turns
+ *                biasing off.
+ *   sounds_like  Optional spellings a transcript may show instead of a
+ *                term; sounds_like_term[i] is the index of the
+ *                vocabulary entry that sounds_like[i] belongs to. A
+ *                spelling must be at least two Unicode code points;
+ *                shorter spellings are ignored, since one letter is too
+ *                little to tell a declared mishearing from an ordinary
+ *                word.
+ *   contextual_terms
+ *                Optional indices into vocabulary for terms corroborated
+ *                by active foreground context (such as words visible on
+ *                screen). Terms of 3-4 letters are fuzzy-matched by sound
+ *                only when listed in contextual_terms or accompanied by a
+ *                usable sounds_like spelling; uncorroborated short terms
+ *                match only exact sounds_like spellings.
+ */
+struct transcribe_parakeet_vocabulary_ext {
+    struct transcribe_ext ext;
+    float                 boost;
+    const char * const *  sounds_like;
+    const int32_t *       sounds_like_term;
+    int32_t               n_sounds_like;
+    const int32_t *       contextual_terms;
+    int32_t               n_contextual_terms;
+};
+
+/* Fills ext.size/kind, boost = -1 (family default), and no spellings. */
+TRANSCRIBE_API void transcribe_parakeet_vocabulary_ext_init(struct transcribe_parakeet_vocabulary_ext * ext);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

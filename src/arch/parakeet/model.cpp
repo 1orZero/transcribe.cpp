@@ -28,7 +28,6 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
-#include "transcribe-prompting.h"
 #include "transcribe/parakeet.h"
 #include "weights.h"
 
@@ -489,6 +488,84 @@ void reset_streaming_decoder_state(ParakeetSession * pc, const ParakeetModel * p
     pc->stream_dec_state.initialized   = true;
 }
 
+// Compile the stream's vocabulary from the begin params (the run-slot
+// extension is borrowed for the begin call only) and drop any retained
+// projections from the previous stream.
+static transcribe_status begin_stream_vocabulary(ParakeetSession *             pc,
+                                                 const ParakeetModel *         pm,
+                                                 const transcribe_run_params * run_params) {
+    pc->stream_capture.clear();
+    pc->stream_vocabulary        = VocabularyBias{};
+    pc->stream_run_params.family = nullptr;
+    if (pm->host_decoder.head_kind == HostHeadKind::CTC) {
+        return TRANSCRIBE_OK;
+    }
+    return compile_vocabulary(pm->tok, run_params, pc->stream_vocabulary);
+}
+
+// Where the streaming decoder appends this chunk's joint encoder
+// projections and predictor checkpoints: nowhere without an active
+// vocabulary. Retention is bounded to the most recent
+// k_stream_vocab_frames frames (and the checkpoints that reach them);
+// spans before them are not rescored.
+static DecodeCapture * stream_capture_sink(ParakeetSession * pc, const ParakeetModel * pm) {
+    if (!pc->stream_vocabulary.active()) {
+        return nullptr;
+    }
+    constexpr int64_t k_stream_vocab_frames = 6000;  // 8 min at 80 ms
+    DecodeCapture &   cap                   = pc->stream_capture;
+    const size_t      joint_h               = static_cast<size_t>(pm->host_decoder.joint.joint_h);
+    const int64_t     held                  = static_cast<int64_t>(cap.enc_proj.size() / std::max<size_t>(joint_h, 1));
+    if (held > k_stream_vocab_frames) {
+        const int64_t drop = held - k_stream_vocab_frames / 2;
+        cap.enc_proj.erase(cap.enc_proj.begin(),
+                           cap.enc_proj.begin() + static_cast<std::ptrdiff_t>(drop * static_cast<int64_t>(joint_h)));
+        cap.enc_proj_first_frame += drop;
+        size_t keep = 0;  // the last checkpoint before the first kept frame stays
+        while (keep + 1 < cap.checkpoints.size() &&
+               pc->raw_tokens[static_cast<size_t>(cap.checkpoints[keep + 1].token)].step_at_emit <
+                   cap.enc_proj_first_frame) {
+            ++keep;
+        }
+        cap.checkpoints.erase(cap.checkpoints.begin(), cap.checkpoints.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
+    return &cap;
+}
+
+// Rescore the finished stream's tokens against its vocabulary. Returns
+// whether the tokens changed.
+static transcribe_status finish_stream_vocabulary(ParakeetSession * pc, const ParakeetModel * pm, bool * changed) {
+    *changed = false;
+    if (!pc->stream_vocabulary.active()) {
+        return TRANSCRIBE_OK;
+    }
+    // rescore_vocabulary still applies exact spelling replacements when the
+    // capture is empty (a stream that retained no frames, or a decoded span
+    // before the first checkpoint), so it always runs for an active bias.
+    const auto           before = pc->raw_tokens.size();
+    std::vector<int32_t> ids_before;
+    for (const auto & t : pc->raw_tokens) {
+        ids_before.push_back(t.id);
+    }
+    const transcribe_status st = rescore_vocabulary(pm->host_decoder, pm->tok, pc->stream_vocabulary,
+                                                    pc->stream_capture, pc->n_threads, pc->raw_tokens);
+    if (st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (pc->raw_tokens.size() != before) {
+        *changed = true;
+    } else {
+        for (size_t i = 0; i < before; ++i) {
+            if (pc->raw_tokens[i].id != ids_before[i]) {
+                *changed = true;
+                break;
+            }
+        }
+    }
+    pc->stream_capture.clear();
+    return TRANSCRIBE_OK;
+}
+
 namespace {
 
 // Forward declarations for the Arch trait below.
@@ -596,8 +673,8 @@ transcribe_status load_header(Loader &                             loader,
         m->hparams_longform = std::move(lf);
     }
 
-    // Vocabulary terms bias the greedy transducer decoders (TDT and RNN-T);
-    // CTC heads do not take them yet.
+    // Transducer heads bias against transcribe_run_params::vocabulary
+    // (vocabulary.h); CTC has no predictor to score a term with.
     transcribe::set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY, m->hparams.head_kind != HeadKind::CTC);
 
     // A multitalker bundle embeds a diarizer: DIARIZATION comes from the file.
@@ -919,81 +996,6 @@ static double parakeet_ms_per_enc_frame(const ParakeetHParams & hp) {
            static_cast<double>(hp.fe_sample_rate);
 }
 
-// Logit bonus per matched vocabulary token after a term's first, in
-// natural-log units. The lowest value that kept the term-recall gains while
-// leaving transcripts of unrelated speech unchanged; see docs/prompting.md.
-constexpr float kVocabularyBoost = 3.0f;
-
-// `term` with the case of its first letter flipped ("Postgres" ->
-// "postgres"), or "" when it does not start with an ASCII letter. Sentence
-// position decides that letter's case in the transcript, not the term list.
-static std::string flip_first_letter(const std::string & term) {
-    std::string out = transcribe::prompting::strip(term);
-    if (out.empty()) {
-        return "";
-    }
-    const char c = out[0];
-    if (c >= 'a' && c <= 'z') {
-        out[0] = static_cast<char>(c - 'a' + 'A');
-    } else if (c >= 'A' && c <= 'Z') {
-        out[0] = static_cast<char>(c - 'A' + 'a');
-    } else {
-        return "";
-    }
-    return out;
-}
-
-// The phrase-boost automaton for this run's vocabulary, or nullptr when the
-// run has none. Terms are tokenized as the model writes them (with the word
-// boundary marker), so a term matches only from the start of a word. Each
-// term also matches with its first letter's case flipped.
-static const transcribe::PhraseBoost * vocabulary_boost(ParakeetSession *             pc,
-                                                        const ParakeetModel *         pm,
-                                                        const transcribe_run_params * params) {
-    std::vector<std::string> terms = transcribe::prompting::terms(params);
-    if (terms.empty() || pm->host_decoder.head_kind == HostHeadKind::CTC) {
-        return nullptr;
-    }
-    if (terms != pc->boost_terms || pc->boost.empty()) {
-        std::vector<std::vector<int32_t>> phrases;
-        for (const std::string & term : terms) {
-            std::vector<int32_t> ids;
-            if (pm->tok.encode_sentencepiece_bpe(term, ids, 0, -1, /*remove_extra_whitespaces=*/true) !=
-                TRANSCRIBE_OK) {
-                log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                        "parakeet: this tokenizer cannot encode vocabulary terms; ignoring them");
-                return nullptr;
-            }
-            bool unknown = false;
-            for (const int32_t id : ids) {
-                unknown = unknown || pm->tok.is_unknown(id);
-            }
-            if (unknown) {
-                log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                        "parakeet: vocabulary term '%s' has characters the model cannot write; skipped", term.c_str());
-                continue;
-            }
-            phrases.push_back(std::move(ids));
-
-            const std::string flipped = flip_first_letter(term);
-            if (!flipped.empty() &&
-                pm->tok.encode_sentencepiece_bpe(flipped, ids, 0, -1,
-                                                 /*remove_extra_whitespaces=*/true) == TRANSCRIBE_OK) {
-                bool flipped_unknown = false;
-                for (const int32_t id : ids) {
-                    flipped_unknown = flipped_unknown || pm->tok.is_unknown(id);
-                }
-                if (!flipped_unknown) {
-                    phrases.push_back(std::move(ids));
-                }
-            }
-        }
-        pc->boost.build(phrases, kVocabularyBoost);
-        pc->boost_terms = std::move(terms);
-    }
-    return pc->boost.empty() ? nullptr : &pc->boost;
-}
-
 // Host-side TDT/RNNT/CTC decode + public result-hierarchy build for one
 // utterance's encoder output. `enc` is the row-major [T_enc, d_enc]
 // activation for ONE utterance; utt_index >= 0 tags the per-utterance
@@ -1026,24 +1028,56 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
             dump_name.c_str(), enc, static_cast<long long>(T_enc) * static_cast<long long>(d_enc), shape, 2, stage);
     }
 
+    VocabularyBias vocabulary;
+    if (pm->host_decoder.head_kind != HostHeadKind::CTC) {
+        if (const transcribe_status st = compile_vocabulary(pm->tok, params, vocabulary); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    // RNN-T models bias inside the decoder (decode_rnnt_tree); TDT models
+    // rescore the greedy transcript afterwards.
+    const bool  tree_mode = vocabulary.active() && pm->host_decoder.head_kind == HostHeadKind::RNNT;
+    TreeOptions tree_options;
+    tree_options.skeleton_boost = vocabulary.boost;
+    tree_options.boost          = vocabulary.boost * k_tree_boost_ratio;
+
+    DecodeCapture   capture;
+    DecodeCapture * capture_out = vocabulary.active() && !tree_mode ? &capture : nullptr;
+
     pc->raw_tokens.clear();
     const int64_t t_dec_start = ggml_time_us();
     {
         transcribe_status st = TRANSCRIBE_OK;
         switch (pm->host_decoder.head_kind) {
             case HostHeadKind::TDT:
-                st = decode_tdt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens,
-                                       vocabulary_boost(pc, pm, params));
+                st = decode_tdt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens, capture_out);
                 break;
             case HostHeadKind::RNNT:
-                st = decode_rnnt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens,
-                                        vocabulary_boost(pc, pm, params));
+                if (tree_mode) {
+                    st = decode_rnnt_tree(pm->host_decoder, pm->tok, enc, T_enc, d_enc, pc->n_threads, tree_options,
+                                          vocabulary, pc->raw_tokens);
+                    if (st == TRANSCRIBE_OK) {
+                        // Exact spellings need no acoustic score, so they
+                        // apply even when the tree pruned the term's shadow.
+                        force_vocabulary_spellings(pm->tok, vocabulary, pc->raw_tokens);
+                    }
+                } else {
+                    st = decode_rnnt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens,
+                                            capture_out);
+                }
                 break;
             case HostHeadKind::CTC:
                 st = decode_ctc_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens);
                 break;
         }
         if (st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    if (capture_out != nullptr) {
+        if (const transcribe_status st =
+                rescore_vocabulary(pm->host_decoder, pm->tok, vocabulary, capture, pc->n_threads, pc->raw_tokens);
+            st != TRANSCRIBE_OK) {
             return st;
         }
     }
@@ -3020,7 +3054,7 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
             pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.lstm_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
-            pc->raw_tokens);
+            pc->raw_tokens, stream_capture_sink(pc, pm));
         st != TRANSCRIBE_OK) {
         return st;
     }
@@ -3453,7 +3487,7 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
             pm->host_decoder, enc_chunk, T_to_decode, d_enc, pc->stream_dec_state.lstm_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
-            pc->raw_tokens);
+            pc->raw_tokens, stream_capture_sink(pc, pm));
         st != TRANSCRIBE_OK) {
         return st;
     }
@@ -3718,15 +3752,6 @@ transcribe_status stream_begin(transcribe_session *             session,
 
     pc->stream_audio_input_samples = 0;
 
-    // Vocabulary biasing is wired into the offline decoders only; say so
-    // rather than drop the terms silently.
-    if (run_params->n_vocabulary > 0) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                "parakeet: vocabulary terms are not applied on the streaming API yet; ignoring %d term(s) "
-                "(use transcribe_run)",
-                run_params->n_vocabulary);
-    }
-
     // -------- Buffered streaming path (parakeet-unified-en-0.6b) --------
     //
     // chunked_limited_with_rc with a 3-tuple training menu. Re-runs the
@@ -3765,6 +3790,9 @@ transcribe_status stream_begin(transcribe_session *             session,
         pc->stream_pcm_buffer.clear();
         pc->raw_tokens.clear();
         pc->stream_run_params = *run_params;
+        if (const transcribe_status st = begin_stream_vocabulary(pc, pm, run_params); st != TRANSCRIBE_OK) {
+            return st;
+        }
         reset_streaming_decoder_state(pc, pm);
         // frame_offset starts at 0, advanced per-chunk by T_to_decode.
         pc->stream_dec_state.frame_offset = 0;
@@ -3788,6 +3816,9 @@ transcribe_status stream_begin(transcribe_session *             session,
                              // clear_result doesn't touch it, so reset here
                              // or a back-to-back stream_begin carries tokens.
     pc->stream_run_params = *run_params;
+    if (const transcribe_status st = begin_stream_vocabulary(pc, pm, run_params); st != TRANSCRIBE_OK) {
+        return st;
+    }
 
     // Multitalker is a transcribe_run concern for now: the incremental
     // streaming API keeps the shipped single-speaker semantics even on a
@@ -4102,7 +4133,11 @@ transcribe_status stream_finalize(transcribe_session * session, transcribe_strea
                 return st;
             }
         }
-        const bool tokens_changed = static_cast<int>(pc->raw_tokens.size()) != prev_n_tokens;
+        bool rescored = false;
+        if (const transcribe_status st = finish_stream_vocabulary(pc, pm, &rescored); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        const bool tokens_changed = rescored || static_cast<int>(pc->raw_tokens.size()) != prev_n_tokens;
         if (tokens_changed || !pc->has_result) {
             rebuild_streaming_result_text(pc, pm);
         }
@@ -4183,7 +4218,11 @@ transcribe_status stream_finalize(transcribe_session * session, transcribe_strea
         }
     }
 
-    const bool tokens_changed = static_cast<int>(pc->raw_tokens.size()) != prev_n_tokens;
+    bool rescored = false;
+    if (const transcribe_status st = finish_stream_vocabulary(pc, pm, &rescored); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    const bool tokens_changed = rescored || static_cast<int>(pc->raw_tokens.size()) != prev_n_tokens;
     if (tokens_changed || !pc->has_result) {
         rebuild_streaming_result_text(pc, pm);
     }
@@ -4211,17 +4250,20 @@ void stream_reset(transcribe_session * session) {
     pc->stream_audio_input_samples = 0;
 }
 
-// Kind+slot probe. No run-slot extensions (always false on _RUN). On
+// Kind+slot probe. On _RUN: PARAKEET_VOCABULARY for transducer heads. On
 // _STREAM: ChunkedLimited takes PARAKEET_STREAM, ChunkedLimitedWithRc
 // takes PARAKEET_BUFFERED_STREAM, offline variants neither.
 bool accepts_ext_kind(const transcribe_model * model, transcribe_ext_slot slot, uint32_t kind) {
     if (model == nullptr) {
         return false;
     }
+    const auto * pm = static_cast<const ParakeetModel *>(model);
+    if (slot == TRANSCRIBE_EXT_SLOT_RUN) {
+        return kind == TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY && pm->hparams.head_kind != HeadKind::CTC;
+    }
     if (slot != TRANSCRIBE_EXT_SLOT_STREAM) {
         return false;
     }
-    const auto * pm = static_cast<const ParakeetModel *>(model);
     switch (pm->hparams.enc_att_context_style) {
         case ParakeetHParams::AttContextStyle::ChunkedLimited:
             return kind == TRANSCRIBE_EXT_KIND_PARAKEET_STREAM;
@@ -4268,6 +4310,16 @@ extern "C" void transcribe_parakeet_stream_ext_init(struct transcribe_parakeet_s
     p->ext.size          = sizeof(*p);
     p->ext.kind          = TRANSCRIBE_EXT_KIND_PARAKEET_STREAM;
     p->att_context_right = -1;  // model default (max accuracy / max latency)
+}
+
+extern "C" void transcribe_parakeet_vocabulary_ext_init(struct transcribe_parakeet_vocabulary_ext * p) {
+    if (p == nullptr) {
+        return;
+    }
+    std::memset(p, 0, sizeof(*p));
+    p->ext.size = sizeof(*p);
+    p->ext.kind = TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY;
+    p->boost    = -1.0f;  // family default
 }
 
 extern "C" void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_parakeet_buffered_stream_ext * p) {

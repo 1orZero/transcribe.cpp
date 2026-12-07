@@ -354,6 +354,15 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
         }
     }
 
+    struct transcribe_parakeet_vocabulary_ext px;
+    transcribe_parakeet_vocabulary_ext_init(&px);
+    if (!args.contextual_vocabulary.empty() &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY)) {
+        px.contextual_terms   = args.contextual_vocabulary.data();
+        px.n_contextual_terms = static_cast<int32_t>(args.contextual_vocabulary.size());
+        rp.family             = &px.ext;
+    }
+
     if (args.keep_special_tags) {
         rp.keep_special_tags = true;
     }
@@ -757,6 +766,15 @@ int run_asr_file(const cli_args &           args,
         if (transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_WHISPER_RUN)) {
             rp.family = &wx.ext;
         }
+    }
+
+    struct transcribe_parakeet_vocabulary_ext px;
+    transcribe_parakeet_vocabulary_ext_init(&px);
+    if (!args.contextual_vocabulary.empty() &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY)) {
+        px.contextual_terms   = args.contextual_vocabulary.data();
+        px.n_contextual_terms = static_cast<int32_t>(args.contextual_vocabulary.size());
+        rp.family             = &px.ext;
     }
 
     if (args.keep_special_tags) {

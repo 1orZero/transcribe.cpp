@@ -34,6 +34,28 @@ pub struct WhisperRunOptions {
     pub max_initial_timestamp: Option<f32>,
 }
 
+/// Parakeet vocabulary-rescoring knobs (run slot, transducer heads), for
+/// the terms in `RunOptions::vocabulary`. Also honored at stream begin.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct ParakeetVocabularyOptions {
+    /// How much less likely (in nats) a term may score than the heard words
+    /// and still replace them. `None` keeps the family default; `Some(0.0)`
+    /// turns rescoring off.
+    pub boost: Option<f32>,
+    /// Extra spellings the transcript may show for a term, as
+    /// `(index into RunOptions::vocabulary, spelling)`.
+    pub sounds_like: Vec<(usize, String)>,
+    /// Indices into `RunOptions::vocabulary` corroborated by active foreground
+    /// context (such as words visible on screen), enabling 3-4 letter acoustic
+    /// rescoring for those terms only.
+    pub contextual_terms: Vec<usize>,
+}
+
 /// Moonshine-streaming stream-extension knobs (stream slot).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -156,6 +178,7 @@ pub enum DiarizeExtension {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RunExtension {
     Whisper(WhisperRunOptions),
+    ParakeetVocabulary(ParakeetVocabularyOptions),
 }
 
 /// A family extension for the stream slot.

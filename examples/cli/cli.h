@@ -41,9 +41,10 @@ struct cli_args {
     transcribe_timestamp_kind  timestamps   = TRANSCRIBE_TIMESTAMPS_AUTO;
 
     // Generic prompting (transcribe_run_params::vocabulary / prompt / prefix).
-    std::vector<std::string> vocabulary;  // --vocabulary TERMS / --vocabulary-file PATH
-    std::string              prompt;      // --prompt TEXT
-    std::string              prefix;      // --prefix TEXT
+    std::vector<std::string> vocabulary;             // --vocabulary TERMS / --vocabulary-file PATH
+    std::vector<int32_t>     contextual_vocabulary;  // --contextual-vocabulary[-file] indices into vocabulary
+    std::string              prompt;                 // --prompt TEXT
+    std::string              prefix;                 // --prefix TEXT
 
     // Whisper-family knobs. Ignored for non-Whisper models.
     std::string                              initial_prompt;                    // --initial-prompt TEXT

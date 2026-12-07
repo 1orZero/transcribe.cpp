@@ -15,6 +15,7 @@
 #include "transcribe-model.h"
 #include "transcribe-session.h"
 #include "transcribe-tokenizer.h"
+#include "vocabulary.h"
 #include "weights.h"
 
 #include <cstdint>
@@ -333,14 +334,11 @@ struct ParakeetSession final : public transcribe_session {
     ggml_tensor * encoder_out = nullptr;
 
     // Per-context scratch reused across runs.
-    std::vector<float>       mel_buf;
-    std::vector<float>       pos_buf;
-    std::vector<float>       pos_div_term;
-    std::vector<float>       enc_host;
-    std::vector<TdtToken>    raw_tokens;
-    // Vocabulary biasing, rebuilt only when the run's terms change.
-    std::vector<std::string> boost_terms;
-    transcribe::PhraseBoost  boost;
+    std::vector<float>    mel_buf;
+    std::vector<float>    pos_buf;
+    std::vector<float>    pos_div_term;
+    std::vector<float>    enc_host;
+    std::vector<TdtToken> raw_tokens;
 
     // Multitalker bundle scratch: streaming-diarizer AOSC/FIFO state for
     // the embedded sortformer forward (diarize=ON runs only).
@@ -358,6 +356,11 @@ struct ParakeetSession final : public transcribe_session {
     // clear_result (the family owns its per-utterance audio scratch).
     std::vector<float>    stream_pcm_buffer;
     transcribe_run_params stream_run_params{};
+    // Vocabulary compiled at stream_begin, and the joint encoder
+    // projections retained for rescoring at finalize (bounded; see
+    // stream_capture_sink in model.cpp).
+    VocabularyBias        stream_vocabulary;
+    DecodeCapture         stream_capture;
     // Convert from cumulative samples so odd feed sizes do not lose fractions.
     int64_t               stream_audio_input_samples = 0;
 
