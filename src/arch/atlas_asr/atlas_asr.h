@@ -37,6 +37,7 @@ struct AtlasAsrSession final : public transcribe_session {
     std::vector<float> mel_buf;
     std::vector<float> enc_buf;
     std::vector<float> logits_buf;
+    std::vector<float> ctc_logits_buf;
     std::vector<float> cross_k_buf;
     std::vector<float> cross_v_buf;
     std::vector<int32_t> ctc_ids;

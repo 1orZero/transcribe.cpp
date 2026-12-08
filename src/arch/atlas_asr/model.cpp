@@ -1,6 +1,7 @@
 // arch/atlas_asr/model.cpp - Atlas model loading and offline CTC -> AED driver.
 #include "atlas_asr.h"
 
+#include "beam.h"
 #include "decoder.h"
 #include "encoder.h"
 #include "ggml-alloc.h"
@@ -263,51 +264,33 @@ transcribe_status run_validate(const transcribe_session * session, const transcr
     if (ext->decode_mode != TRANSCRIBE_ATLAS_ASR_DECODE_AED_GREEDY &&
         ext->decode_mode != TRANSCRIBE_ATLAS_ASR_DECODE_CTC_GREEDY) return TRANSCRIBE_ERR_INVALID_ARG;
     if (ext->max_tokens < 0 || ext->max_tokens > cm->hparams.max_tokens) return TRANSCRIBE_ERR_INVALID_ARG;
+    if (ext->beam_size < 0 || ext->beam_size > 16) return TRANSCRIBE_ERR_INVALID_ARG;
+    if (!std::isfinite(ext->ctc_weight) || ext->ctc_weight < 0.0f || ext->ctc_weight > 1.0f)
+        return TRANSCRIBE_ERR_INVALID_ARG;
     return TRANSCRIBE_OK;
 }
 
-transcribe_status run(transcribe_session * session, const float * pcm, int n_samples,
-                      const transcribe_run_params * params) {
-    if (session == nullptr || pcm == nullptr || n_samples <= 0) return TRANSCRIBE_ERR_INVALID_ARG;
-    auto * cc = static_cast<AtlasAsrSession *>(session);
-    auto * cm = static_cast<AtlasAsrModel *>(cc->model);
+struct RunConfig {
+    transcribe_atlas_asr_decode_mode decode_mode = TRANSCRIBE_ATLAS_ASR_DECODE_AED_GREEDY;
+    int max_tokens = 0;
+    int beam_size = 4;
+    float ctc_weight = 0.25f;
+};
+
+transcribe_status run_chunk(AtlasAsrSession * cc, AtlasAsrModel * cm, const float * pcm, int n_samples,
+                            const transcribe_run_params * params, const RunConfig & config) {
+    if (pcm == nullptr || n_samples <= 0) return TRANSCRIBE_ERR_INVALID_ARG;
     if (cc->poll_abort()) return TRANSCRIBE_ERR_ABORTED;
-    debug::init();
     cc->clear_result();
     cc->t_mel_us = cc->t_encode_us = cc->t_decode_us = 0;
-    auto decode_mode = TRANSCRIBE_ATLAS_ASR_DECODE_AED_GREEDY;
-    int max_tokens = cm->hparams.max_tokens;
-    if (params != nullptr && params->family != nullptr) {
-        const auto * ext = reinterpret_cast<const transcribe_atlas_asr_run_ext *>(params->family);
-        decode_mode = ext->decode_mode;
-        if (ext->max_tokens > 0) max_tokens = ext->max_tokens;
-    }
-
-    // AtlasASR.load_mono_16k(normalize_rms=True), including its peak cap.
-    cc->pcm_buf.assign(pcm, pcm + n_samples);
-    double sumsq = 0.0;
-    float peak = 0.0f;
-    for (float v : cc->pcm_buf) {
-        sumsq += static_cast<double>(v) * v;
-        peak = std::max(peak, std::fabs(v));
-    }
-    const double rms = std::sqrt(sumsq / n_samples + 1.0e-12);
-    if (rms >= 1.0e-6) {
-        const float gain = std::min(0.10f / static_cast<float>(rms), 0.95f / std::max(peak, 1.0e-6f));
-        for (float & v : cc->pcm_buf) v *= gain;
-    }
 
     const int64_t mel_start = ggml_time_us();
     int n_mels = 0;
     int t10 = 0;
-    if (auto st = cm->mel->compute(cc->pcm_buf.data(), cc->pcm_buf.size(), cc->mel_buf,
+    if (auto st = cm->mel->compute(pcm, n_samples, cc->mel_buf,
                                    n_mels, t10, cc->n_threads); st != TRANSCRIBE_OK) return st;
     cc->t_mel_us = ggml_time_us() - mel_start;
     if (n_mels != cm->hparams.fe_num_mels || t10 <= 0) return TRANSCRIBE_ERR_INVALID_ARG;
-    if (n_samples > 28 * cm->hparams.fe_sample_rate) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "atlas_asr: input exceeds the 28 s reference chunk window");
-    }
-
     if (!reset_compute(cc)) return TRANSCRIBE_ERR_OOM;
     if (auto st = ensure_sched(cc, cm); st != TRANSCRIBE_OK) return st;
     EncoderBuild eb = build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, t10, cc->encoder_use_flash);
@@ -336,23 +319,32 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     const int vocab = cm->hparams.vocab_size;
     const int t40 = eb.t40;
     cc->enc_buf.resize(static_cast<size_t>(d) * t40);
-    cc->logits_buf.resize(static_cast<size_t>(vocab) * t40);
+    cc->ctc_logits_buf.resize(static_cast<size_t>(vocab) * t40);
     ggml_backend_tensor_get(eb.enc_out, cc->enc_buf.data(), 0, cc->enc_buf.size() * sizeof(float));
-    ggml_backend_tensor_get(eb.ctc_logits, cc->logits_buf.data(), 0, cc->logits_buf.size() * sizeof(float));
+    ggml_backend_tensor_get(eb.ctc_logits, cc->ctc_logits_buf.data(), 0, cc->ctc_logits_buf.size() * sizeof(float));
 
     const int64_t dec_start = ggml_time_us();
     cc->ctc_ids.clear();
     int prev = cm->hparams.blank_id;
     for (int t = 0; t < t40; ++t) {
-        const float * row = cc->logits_buf.data() + static_cast<size_t>(t) * vocab;
+        const float * row = cc->ctc_logits_buf.data() + static_cast<size_t>(t) * vocab;
         int best = 0;
         for (int v = 1; v < vocab; ++v) if (row[v] > row[best]) best = v;
         if (best != prev && best >= 7) cc->ctc_ids.push_back(best);
         prev = best;
     }
 
-    if (decode_mode == TRANSCRIBE_ATLAS_ASR_DECODE_CTC_GREEDY) {
+    if (config.decode_mode == TRANSCRIBE_ATLAS_ASR_DECODE_CTC_GREEDY) {
         cc->token_ids = cc->ctc_ids;
+        cc->t_decode_us = ggml_time_us() - dec_start;
+        populate_result(cc, cm, n_samples, params != nullptr && params->keep_special_tags);
+        return TRANSCRIBE_OK;
+    }
+
+    if (config.beam_size > 1) {
+        if (auto st = decode_aed_beam(cc, cm, t40, resolve_language(cm->hparams,
+                params != nullptr ? params->language : nullptr), config.max_tokens, config.beam_size, config.ctc_weight);
+            st != TRANSCRIBE_OK) return st;
         cc->t_decode_us = ggml_time_us() - dec_start;
         populate_result(cc, cm, n_samples, params != nullptr && params->keep_special_tags);
         return TRANSCRIBE_OK;
@@ -396,7 +388,7 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     int next = argmax_masked(cc->logits_buf.data(), vocab, cm->hparams.blank_id, cm->hparams.pad_id);
     bool done = next == cm->hparams.eos_id;
     if (!done) cc->token_ids.push_back(next);
-    const int cap = std::min(max_tokens, std::max(12, static_cast<int>(1.40 * cc->ctc_ids.size() + 12)));
+    const int cap = std::min(config.max_tokens, std::max(12, static_cast<int>(1.40 * cc->ctc_ids.size() + 12)));
 
     if (!reset_compute(cc)) return TRANSCRIBE_ERR_OOM;
     DecoderStepBuild sb = build_decoder_step(cc->compute_ctx, cm->weights, cm->hparams,
@@ -452,6 +444,118 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     return TRANSCRIBE_OK;
 }
 
+transcribe_status run(transcribe_session * session, const float * pcm, int n_samples,
+                      const transcribe_run_params * params) {
+    if (session == nullptr || pcm == nullptr || n_samples <= 0) return TRANSCRIBE_ERR_INVALID_ARG;
+    auto * cc = static_cast<AtlasAsrSession *>(session);
+    auto * cm = static_cast<AtlasAsrModel *>(cc->model);
+    if (cc->poll_abort()) return TRANSCRIBE_ERR_ABORTED;
+    debug::init();
+
+    RunConfig config;
+    config.max_tokens = cm->hparams.max_tokens;
+    if (params != nullptr && params->family != nullptr) {
+        const auto * ext = reinterpret_cast<const transcribe_atlas_asr_run_ext *>(params->family);
+        config.decode_mode = ext->decode_mode;
+        if (ext->max_tokens > 0) config.max_tokens = ext->max_tokens;
+        if (ext->beam_size > 0) config.beam_size = ext->beam_size;
+        config.ctc_weight = ext->ctc_weight;
+    }
+
+    // Normalize once for the whole utterance, then split the normalized
+    // samples exactly like atlas_asr._split_long_audio_16k.
+    cc->pcm_buf.assign(pcm, pcm + n_samples);
+    double sumsq = 0.0;
+    float peak = 0.0f;
+    for (float v : cc->pcm_buf) {
+        sumsq += static_cast<double>(v) * v;
+        peak = std::max(peak, std::fabs(v));
+    }
+    const double rms = std::sqrt(sumsq / n_samples + 1.0e-12);
+    if (rms >= 1.0e-6) {
+        const float gain = std::min(0.10f / static_cast<float>(rms), 0.95f / std::max(peak, 1.0e-6f));
+        for (float & v : cc->pcm_buf) v *= gain;
+    }
+
+    const int sr = cm->hparams.fe_sample_rate;
+    const int max_n = 28 * sr;
+    if (n_samples <= max_n) return run_chunk(cc, cm, cc->pcm_buf.data(), n_samples, params, config);
+
+    std::vector<std::pair<int, int>> chunks;
+    const int step_hi = 24 * sr;
+    const int step_lo = 16 * sr;
+    for (int pos = 0; pos < n_samples;) {
+        if (n_samples - pos <= max_n) {
+            chunks.push_back({ pos, n_samples - pos });
+            break;
+        }
+        const int begin = pos + step_lo;
+        const int end = pos + step_hi;
+        const int n_frames = (end - begin) / 1280;
+        int quiet = 0;
+        double best = std::numeric_limits<double>::infinity();
+        for (int f = 0; f < n_frames; ++f) {
+            double ss = 0.0;
+            const float * frame = cc->pcm_buf.data() + begin + f * 1280;
+            for (int j = 0; j < 1280; ++j) ss += static_cast<double>(frame[j]) * frame[j];
+            const double value = ss / 1280;
+            if (value < best) {
+                best = value;
+                quiet = f;
+            }
+        }
+        const int cut = begin + quiet * 1280 + 640;
+        chunks.push_back({ pos, cut - pos });
+        pos = cut;
+    }
+
+    std::vector<transcribe_session::ResultSet> results;
+    results.reserve(chunks.size());
+    for (const auto & chunk : chunks) {
+        if (auto st = run_chunk(cc, cm, cc->pcm_buf.data() + chunk.first, chunk.second, params, config);
+            st != TRANSCRIBE_OK) return st;
+        results.push_back(cc->capture_result());
+    }
+
+    cc->clear_result();
+    cc->token_ids.clear();
+    std::vector<std::string> text_parts;
+    std::vector<std::string> raw_parts;
+    for (int i = 0; i < static_cast<int>(results.size()); ++i) {
+        const auto & rs = results[i];
+        cc->t_mel_us += rs.t_mel_us;
+        cc->t_encode_us += rs.t_encode_us;
+        cc->t_decode_us += rs.t_decode_us;
+        const int64_t offset_ms = static_cast<int64_t>(chunks[i].first) * 1000 / sr;
+        const int first_token = cc->tokens.size();
+        for (auto seg : rs.segments) {
+            seg.t0_ms += offset_ms;
+            seg.t1_ms += offset_ms;
+            seg.first_token = first_token;
+            cc->segments.push_back(std::move(seg));
+        }
+        for (auto token : rs.tokens) {
+            token.seg_index = i;
+            cc->tokens.push_back(std::move(token));
+        }
+        if (!rs.full_text.empty()) text_parts.push_back(rs.full_text);
+        if (!rs.raw_text.empty()) raw_parts.push_back(rs.raw_text);
+    }
+    auto join = [](const std::vector<std::string> & parts) {
+        std::string out;
+        for (const auto & part : parts) {
+            if (!out.empty()) out.push_back(' ');
+            out += part;
+        }
+        return out;
+    };
+    cc->full_text = join(text_parts);
+    cc->raw_text = join(raw_parts);
+    cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
+    cc->has_result = true;
+    return TRANSCRIBE_OK;
+}
+
 }  // namespace
 
 extern "C" void transcribe_atlas_asr_run_ext_init(struct transcribe_atlas_asr_run_ext * ext) {
@@ -460,6 +564,8 @@ extern "C" void transcribe_atlas_asr_run_ext_init(struct transcribe_atlas_asr_ru
     ext->ext.kind = TRANSCRIBE_EXT_KIND_ATLAS_ASR_RUN;
     ext->decode_mode = TRANSCRIBE_ATLAS_ASR_DECODE_AED_GREEDY;
     ext->max_tokens = 0;
+    ext->beam_size = 4;
+    ext->ctc_weight = 0.25f;
 }
 
 extern const Arch arch = {

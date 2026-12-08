@@ -77,6 +77,7 @@ add_library(transcribe
     arch/atlas_asr/weights.cpp
     arch/atlas_asr/encoder.cpp
     arch/atlas_asr/decoder.cpp
+    arch/atlas_asr/beam.cpp
     arch/moss/model.cpp
     arch/moss/capabilities.cpp
     arch/moss/diarize.cpp

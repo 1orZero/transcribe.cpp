@@ -63,30 +63,34 @@ def main() -> None:
     p.add_argument("--oracle", type=Path, required=True)
     p.add_argument("--cpp-dir", type=Path, required=True)
     p.add_argument("--dump-dir", type=Path)
+    p.add_argument("--reference-key", choices=["reference_greedy", "reference_beam4"], default="reference_greedy")
     args = p.parse_args()
     ref = json.loads((args.oracle / "reference.json").read_text())
     rows = []
     for clip in ref["clips"]:
         path = args.cpp_dir / f"{Path(clip['wav']).stem}.txt"
         text = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+        reference = clip[args.reference_key]
         row = {
             "index": clip["index"], "id": clip["id"], "cpp": text,
-            "exact_reference": text == clip["reference_greedy"],
-            "wer_vs_reference": wer(clip["reference_greedy"], text),
-            "cer_vs_reference": cer(clip["reference_greedy"], text),
+            "reference": reference,
+            "exact_reference": text == reference,
+            "wer_vs_reference": wer(reference, text),
+            "cer_vs_reference": cer(reference, text),
             "wer_vs_gold": wer(clip["gold"], text),
             "cer_vs_gold": cer(clip["gold"], text),
-            "reference_wer_vs_gold": clip["reference_greedy_wer"],
+            "reference_wer_vs_gold": wer(clip["gold"], reference),
+            "reference_cer_vs_gold": cer(clip["gold"], reference),
         }
         rows.append(row)
         print(json.dumps(row, ensure_ascii=False))
     summary = {
         "n": len(rows), "exact": sum(r["exact_reference"] for r in rows),
         "aggregate_wer_vs_reference": wer(
-            " ".join(c["reference_greedy"] for c in ref["clips"]),
+            " ".join(c[args.reference_key] for c in ref["clips"]),
             " ".join(r["cpp"] for r in rows)),
         "aggregate_cer_vs_reference": cer(
-            " ".join(c["reference_greedy"] for c in ref["clips"]),
+            " ".join(c[args.reference_key] for c in ref["clips"]),
             " ".join(r["cpp"] for r in rows)),
         "aggregate_wer_vs_gold": wer(
             " ".join(c["gold"] for c in ref["clips"]), " ".join(r["cpp"] for r in rows)),
