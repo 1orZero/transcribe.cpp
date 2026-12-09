@@ -21,6 +21,14 @@ Probe `transcribe_model_supports()` for the matching feature bit.
 | Fun-ASR-Nano | yes | | | |
 | MOSS-Transcribe-Diarize | yes | | | |
 | Parakeet (TDT and RNN-T heads) | yes | | | |
+| Cohere Transcribe 2, context-trained (Kiita) | | yes | | |
+
+Cohere Transcribe 2 takes a context prompt only from a GGUF that sets
+`stt.cohere_v2.prompt.context_token_id` (int32, the id of
+`<|startofcontext|>`), as a Kiita GGUF does. The
+prompt is tokenized as plain text and placed right after `<|startofcontext|>`,
+keeping its first 256 tokens; it widens the sequence cap by its length, so it
+does not shorten the transcript. The released checkpoints take no context.
 
 Per-model formats and restrictions are in each model doc's **Prompting:**
 note under [`models/`](models/).

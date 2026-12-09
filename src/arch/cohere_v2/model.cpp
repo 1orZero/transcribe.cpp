@@ -92,6 +92,9 @@ namespace {
 
 constexpr const char * kTag = "cohere_v2";
 
+// Context prompt budget in tokens: Kiita's prompt_context.max_tokens.
+constexpr int kMaxContextTokens = 256;
+
 // ggml-cpu's llamafile sgemm (F32 x F32, contiguous src1) needs >= 4 src1
 // rows on these targets and handles any row count elsewhere; with fewer rows
 // it falls back to the per-element vec_dot kernel, which accumulates in a
@@ -374,6 +377,9 @@ transcribe_status load_header(Loader &                             loader,
     if (const auto st = read_hparams(loader.gguf(), m->hparams); st != TRANSCRIBE_OK) {
         return st;
     }
+    if (m->hparams.prompt_context_id >= 0) {
+        transcribe::set_feature(m.get(), TRANSCRIBE_FEATURE_CONTEXT_PROMPT, true);
+    }
     if (const auto st = m->text.load(loader.gguf()); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -525,6 +531,21 @@ transcribe_status make_run_config(CohereV2Session *             s,
 
     // Prompt: prefix + style + language (P apply_transcription_request).
     rc.prompt = hp.prompt_prefix_ids;
+    // Context text goes right after <|startofcontext|>, tokenized as
+    // `tokenizer.encode(text, add_special_tokens=False)` (Kiita's recipe). The
+    // dispatcher clears `prompt` unless the GGUF set prompt_context_id.
+    int n_context = 0;
+    if (params != nullptr && params->prompt != nullptr && params->prompt[0] != '\0' && hp.prompt_context_id >= 0) {
+        std::vector<int32_t> context = m->text.encode(params->prompt);
+        if (static_cast<int>(context.size()) > kMaxContextTokens) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: context prompt of %zu tokens keeps its first %d", kTag,
+                    context.size(), kMaxContextTokens);
+            context.resize(kMaxContextTokens);
+        }
+        const auto slot = std::find(rc.prompt.begin(), rc.prompt.end(), hp.prompt_context_id) + 1;
+        rc.prompt.insert(slot, context.begin(), context.end());
+        n_context = static_cast<int>(context.size());
+    }
     std::string style;
     switch (params != nullptr ? params->transcript_style : TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT) {
         case TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM:
@@ -573,9 +594,10 @@ transcribe_status make_run_config(CohereV2Session *             s,
         (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? TRANSCRIBE_TIMESTAMPS_WORD : req;
     rc.dump = resolve_dump_level();
 
-    // Sequence cap: generation_config.max_length (prompt included); the
-    // session n_ctx knob may only lower it.
-    rc.cap = hp.gen_max_length;
+    // Sequence cap: generation_config.max_length (prompt included), widened by
+    // the context so it does not shorten the transcript, within the decoder's
+    // positions; the session n_ctx knob may only lower it.
+    rc.cap = std::min(hp.gen_max_length + n_context, std::max(hp.dec_max_pos, hp.gen_max_length));
     if (s->n_ctx > 0 && s->n_ctx < rc.cap) {
         rc.cap = s->n_ctx;
     }
