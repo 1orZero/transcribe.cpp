@@ -10,6 +10,7 @@
 #include "transcribe-meta.h"
 #include "transcribe-weights-util.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -199,6 +200,7 @@ transcribe_status read_hparams(const gguf_context * g, HParams & hp) {
     CV2_STATUS(req_strs(g, P "transcript_styles", hp.prompt_styles));
     CV2_STATUS(req_i32s(g, P "transcript_style_token_ids", hp.prompt_style_ids));
     CV2_STATUS(req_str(g, P "default_transcript_style", hp.prompt_default_style));
+    CV2_STATUS(read_optional_int32_kv(g, P "context_token_id", kTag, -1, hp.prompt_context_id));
 #undef P
     CV2_STATUS(req_strs(g, "stt.cohere_v2.no_space_languages", hp.no_space_languages));
 
@@ -311,6 +313,12 @@ transcribe_status read_hparams(const gguf_context * g, HParams & hp) {
     if (hp.prompt_prefix_ids.empty() || hp.prompt_languages.size() != hp.prompt_language_ids.size() ||
         hp.prompt_styles.size() != hp.prompt_style_ids.size() || hp.prompt_styles.empty()) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: malformed prompt KVs", kTag);
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    if (hp.prompt_context_id >= 0 && std::find(hp.prompt_prefix_ids.begin(), hp.prompt_prefix_ids.end(),
+                                               hp.prompt_context_id) == hp.prompt_prefix_ids.end()) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: context token %d is not in the prompt prefix", kTag,
+                hp.prompt_context_id);
         return TRANSCRIBE_ERR_GGUF;
     }
     {

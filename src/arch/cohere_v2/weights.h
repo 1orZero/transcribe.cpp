@@ -75,6 +75,10 @@ struct HParams {
     std::vector<std::string> prompt_styles;
     std::vector<int32_t>     prompt_style_ids;
     std::string              prompt_default_style;
+    // <|startofcontext|>'s id when the checkpoint was trained to read context
+    // text right after it in the prefix (a context LoRA such as Kiita); -1
+    // when the model takes no context (the released Cohere checkpoints).
+    int32_t                  prompt_context_id = -1;
     std::vector<std::string> no_space_languages;
 
     // ---- Long-form chunker (feature extractor) ----
